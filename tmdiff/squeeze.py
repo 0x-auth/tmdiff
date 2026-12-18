@@ -1,6 +1,7 @@
 """Stage 0/3: Streaming NLMS-Huber harmonic noise filter & secret scrubber (zero deps)."""
 from collections import deque
 import math
+import re
 
 DIM = 4096
 DIM_MASK = DIM - 1
@@ -58,6 +59,20 @@ def scrub_secrets(line: str) -> tuple[str, int]:
     return " ".join(words), count
 
 
+SEVERE = {"error", "err", "fatal", "critical", "crit", "panic", "emerg", "alert",
+          "exception", "traceback", "warn", "warning", "failed", "failure"}
+MAX_TEMPLATES = 64  # per collapsed run; the rest are counted as "other"
+
+
+def severity(line: str) -> bool:
+    """True if the line carries a warning-or-worse marker as a whole word."""
+    for tok in line.split():
+        t = tok.strip("[]():,;=\"'<>").lower()
+        if t in SEVERE or t.endswith("error") or t.endswith("exception"):
+            return True
+    return False
+
+
 class NlmsHuberFilter:
     def __init__(self, mu: float = 0.45, delta: float = 0.45):
         self.weights = [0.0] * DIM
@@ -68,6 +83,8 @@ class NlmsHuberFilter:
         self.pre_ctx: deque[tuple[int, str]] = deque(maxlen=1)
         self.post_rem = 0
         self.collapsed_run = 0
+        self.run_templates: dict[str, list] = {}
+        self.run_other = 0
         self.in_burst = False
         self.stats = dict(in_b=0, out_b=0, in_l=0, out_l=0, bursts=0, secrets=0)
 
@@ -112,6 +129,49 @@ class NlmsHuberFilter:
 
         return (err > self.delta and self.stats["in_l"] > 2), round(err, 4)
 
+    def _note_collapsed(self, idx: int, text: str) -> None:
+        """Remember what a collapsed line was, so the run can name it later."""
+        # Digit runs of any length are one placeholder here, so "conn=7" and
+        # "conn=42" are the same template.
+        key = re.sub(r"#+", "#", structural_skeleton(text))
+        t = self.run_templates.get(key)
+        if t is None:
+            if len(self.run_templates) >= MAX_TEMPLATES and not severity(text):
+                self.run_other += 1
+                return
+            t = self.run_templates[key] = [0, idx, idx, text, severity(text)]
+        t[0] += 1
+        t[2] = idx
+
+    def _flush_collapsed(self, idx: int) -> dict:
+        """One 'collapsed' event that says what it holds. Every warning-or-worse
+        template is named with its count and line range; the largest ordinary
+        template is named too; the rest are summed."""
+        ts = sorted(self.run_templates.items(), key=lambda kv: (not kv[1][4], -kv[1][0]))
+        templates = [{"template": k, "count": v[0], "first_line": v[1], "last_line": v[2],
+                      "sample": v[3], "severe": v[4]} for k, v in ts]
+        named = [t for t in templates if t["severe"]]
+        plain = [t for t in templates if not t["severe"]]
+        if plain:
+            named.append(plain[0])
+        rest = self.collapsed_run - sum(t["count"] for t in named)
+
+        def show(t):
+            rng = f"line {t['first_line']}" if t["count"] == 1 else f"lines {t['first_line']}-{t['last_line']}"
+            return f"{t['count']}\u00d7 {t['template'][:80]} ({rng})"
+
+        parts = [show(t) for t in named] + ([f"{rest} other"] if rest > 0 else [])
+        ev = {
+            "line": idx,
+            "kind": "collapsed",
+            "collapsed_count": self.collapsed_run,
+            "templates": templates,
+            "other_count": self.run_other,
+            "text": f"\u00b7\u00b7\u00b7 [\u00d7{self.collapsed_run} collapsed: " + "; ".join(parts) + "] \u00b7\u00b7\u00b7",
+        }
+        self.collapsed_run, self.run_templates, self.run_other = 0, {}, 0
+        return ev
+
     def squeeze_stream(self, lines) -> list[dict]:
         """Filter an iterable of raw lines into compact turning-point events with context."""
         emitted: list[dict] = []
@@ -129,18 +189,16 @@ class NlmsHuberFilter:
                     emitted.append({"line": idx, "kind": "context", "error": err, "text": clean})
                     self.post_rem -= 1
                 else:
-                    self.collapsed_run += 1
+                    # The pre-context slot holds the newest collapsed line; when
+                    # it is evicted it really is collapsed, so it is noted then.
+                    if len(self.pre_ctx) == self.pre_ctx.maxlen:
+                        self.collapsed_run += 1
+                        self._note_collapsed(*self.pre_ctx[0])
                     self.in_burst = False
                     self.pre_ctx.append((idx, clean))
             else:
                 if self.collapsed_run > 0:
-                    emitted.append({
-                        "line": idx,
-                        "kind": "collapsed",
-                        "collapsed_count": self.collapsed_run,
-                        "text": f"··· [×{self.collapsed_run} harmonic lines collapsed] ···",
-                    })
-                    self.collapsed_run = 0
+                    emitted.append(self._flush_collapsed(idx))
                 if not self.in_burst:
                     self.stats["bursts"] += 1
                     self.in_burst = True
@@ -150,11 +208,9 @@ class NlmsHuberFilter:
                 emitted.append({"line": idx, "kind": "anomaly", "error": err, "text": clean})
                 self.post_rem = 1
 
+        while self.pre_ctx:
+            self.collapsed_run += 1
+            self._note_collapsed(*self.pre_ctx.popleft())
         if self.collapsed_run > 0:
-            emitted.append({
-                "line": self.stats["in_l"],
-                "kind": "collapsed",
-                "collapsed_count": self.collapsed_run,
-                "text": f"··· [×{self.collapsed_run} harmonic lines collapsed] ···",
-            })
+            emitted.append(self._flush_collapsed(self.stats["in_l"]))
         return emitted

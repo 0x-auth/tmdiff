@@ -6,7 +6,11 @@
 
 ## Pipeline
 
-1. **Streaming Harmonic Squeeze & Secret Scrub (`squeeze.py`)**: 4096-dim FNV-1a NLMS-Huber filter that collapses repetitive log lines in `O(1)` memory while redacting API keys (`sk-`, `ghp_`, `AKIA`, JWTs).
+1. **Streaming Harmonic Squeeze & Secret Scrub (`squeeze.py`)**: 4096-dim FNV-1a NLMS-Huber filter that collapses repetitive log lines while redacting API keys (`sk-`, `ghp_`, `AKIA`, JWTs). A collapsed run says what it holds: every warning-or-worse template is named with its count and line range, so a repeated `ERROR` is folded, never lost:
+
+   ```
+   ··· [×1769 collapsed: 17× <NUM> <NUM> ERROR db timeout after #s conn=# (lines 293-1836); 1752× <NUM> <NUM> INFO GET /api/items/# <NUM> #ms (lines 232-2000)] ···
+   ```
 2. **True Timeline Anchoring (`timeline.py`)**: Extracts microsecond birth timestamps directly from platform IDs **and full URLs** (Slack permalinks, X/Twitter status links, Discord message URLs, Gmail hex IDs, UUIDv1/v7) and flags undecodable IDs as `UNANCHORED`.
 3. **Structural Fingerprinting (`fingerprint.py`)**: Strips variable literals, URLs, and hex hashes while binding negations (`not converge` -> `¬converge`).
 4. **Bidirectional Causal Turning Points (`causal.py`)**: Forward and retrocausal error learning (`√(F · Bᵀ)`) isolates high-surprise pivots and symmetric concept links.
